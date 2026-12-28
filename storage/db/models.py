@@ -148,7 +148,7 @@ class Endpoint(Base):
 
     asset_map: Mapped[AssetMap] = relationship(back_populates="endpoints")
     attack_tasks: Mapped[list[AttackTask]] = relationship(back_populates="endpoint")
-    findings: Mapped[list[Finding]] = relationship(back_populates="affected_endpoint")
+    findings: Mapped[list[Finding]] = relationship(back_populates="affected_endpoint", lazy="selectin")
 
 
 class AttackTask(Base):

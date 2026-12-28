@@ -21,8 +21,16 @@ class RaceAdvancedRule(AttackRule):
 
     def matches(self, endpoint: Endpoint, asset_map: AssetMap) -> bool:
         del asset_map
-        if self._has_existing_race_finding(endpoint=endpoint):
-            return False
+        # Deliberately not checking _has_existing_race_finding here: without a
+        # ScanContext (matches() gets none), that falls back to the lazy ORM
+        # relationship endpoint.findings, whose load requires DB I/O that
+        # isn't available in this synchronous, non-greenlet code path and
+        # raises sqlalchemy.exc.MissingGreenlet for any endpoint not already
+        # holding a loaded findings collection. generate_tasks() re-runs the
+        # same check with a real context (context.prior_findings) and skips
+        # task generation for endpoints that already have one, so dropping it
+        # here only means such endpoints are matched but then generate zero
+        # tasks — never an incorrect duplicate finding.
         return bool(
             self.detect_limit_override_candidates(endpoint)
             or self.detect_double_spend_candidates(endpoint)

@@ -300,7 +300,14 @@ class AttackPlanner:
         rule: AttackRule,
         identity_matrix: dict[str, IdentityContext] | None,
     ) -> list[tuple[str, str]] | None:
-        if rule.attack_class not in {"bola", "tenant_isolation", "privilege_escalation"}:
+        if rule.attack_class not in {
+            "bola",
+            "tenant_isolation",
+            "privilege_escalation",
+            "oauth_grant_abuse",
+            "ssh_key_injection",
+            "mailbox_exposure",
+        }:
             return None
         if not identity_matrix or len(identity_matrix) < 2:
             return None
@@ -312,7 +319,7 @@ class AttackPlanner:
         if len(identities) < 2:
             return None
 
-        if rule.attack_class == "bola":
+        if rule.attack_class in {"bola", "oauth_grant_abuse", "ssh_key_injection", "mailbox_exposure"}:
             owner_name = identities[0][0]
             return [(owner_name, attacker_name) for attacker_name, _ in identities[1:]]
 

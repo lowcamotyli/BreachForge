@@ -42,6 +42,12 @@ BUSINESS_LOGIC_MUTATING_CLASSES = frozenset(
         "cart_price_manipulation",
     }
 )
+CREDENTIAL_MUTATING_CLASSES = frozenset(
+    {
+        "oauth_grant_abuse",
+        "ssh_key_injection",
+    }
+)
 
 
 class GuardrailViolation(RuntimeError):
@@ -257,6 +263,13 @@ class AttackWorker:
                 if probe_race_group_id is not None:
                     raw_probe.request["_race_group_id"] = str(probe_race_group_id)
 
+                single_request_extracted_values = self._extract_patterned_json_values(self._response_json(response))
+                if single_request_extracted_values:
+                    raw_probe.response["extracted_values"] = {
+                        key: ("[REDACTED]" if self._is_sensitive_chain_key(key) else value)
+                        for key, value in single_request_extracted_values.items()
+                    }
+
                 evidence_metadata: dict[str, str] = {}
                 if probe_type == "replay":
                     evidence_metadata["chain_id"] = f"{task.id}_replay"
@@ -305,6 +318,12 @@ class AttackWorker:
         method = str(raw_method).upper()
         if method in {"POST", "PUT", "PATCH", "DELETE"} and not policy.mutating_allowed:
             raise PolicyViolationError("mutating request blocked by policy", policy_field="mutating_allowed")
+
+        attack_class = str(task.attack_class).strip().lower()
+        if attack_class in CREDENTIAL_MUTATING_CLASSES and not policy.credential_mutation_allowed:
+            raise PolicyViolationError(
+                "credential-mutating attack class blocked by policy", policy_field="credential_mutation_allowed"
+            )
 
         if policy.allowed_domains:
             target_url_hint = getattr(task, "target_url", None)

@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -32,6 +33,9 @@ from execution_plane.validator.strategies.oauth import (
     OauthStateCsrfStrategy,
     OauthTokenReuseStrategy,
 )
+from execution_plane.validator.strategies.oauth_grant_abuse import OauthGrantAbuseStrategy
+from execution_plane.validator.strategies.ssh_key_injection import SshKeyInjectionStrategy
+from execution_plane.validator.strategies.mailbox_exposure import MailboxExposureStrategy
 from execution_plane.validator.strategies.privilege_escalation import PrivilegeEscalationStrategy
 from execution_plane.validator.strategies.rate_limit_abuse import RateLimitAbuseStrategy
 from execution_plane.validator.strategies.session_misuse import SessionMisuseStrategy
@@ -83,7 +87,7 @@ from execution_plane.validator.strategies.race_advanced import (
 from execution_plane.validator.strategies.race_condition import RaceConditionStrategy
 from execution_plane.validator.state_diff import compute_diff
 from execution_plane.planner.decision_log import FeedbackPayload, FeedbackReason, TaskOutcome
-from storage.db.models import AttackTask, ProofArtifact, RawProbe
+from storage.db.models import AttackTask, AttackTaskStatus, ProofArtifact, RawProbe
 from storage.db.session import AsyncSessionLocal
 from storage.evidence.store import EvidenceStore
 from storage.evidence.state_store import StateSnapshot
@@ -100,6 +104,9 @@ logger = structlog.get_logger(__name__)
 
 DEFAULT_PROOF_CONFIDENCE_THRESHOLD = float(os.getenv("DEFAULT_PROOF_CONFIDENCE_THRESHOLD", "0.85"))
 LOW_CONFIDENCE_STORE_THRESHOLD = 0.50
+_CLEANUP_PLACEHOLDER_RE = re.compile(r"\{(?:extracted\.)?([a-zA-Z0-9_]+)\}")
+_DIFFERENTIAL_SUCCESS_STATUSES = {200, 201, 204}
+_IDENTIFIER_FIELD_RE = re.compile(r"(^id$|_id$|id$|token|session)", re.IGNORECASE)
 _FORBIDDEN_IDENTITY_LABEL_TOKENS: tuple[str, ...] = ("token", "cookie", "bearer", "authorization", "password", "secret")
 _RACE_RECONCILE_CLASSES: frozenset[str] = frozenset(
     {
@@ -156,6 +163,9 @@ SUPPORTED_ATTACK_CLASSES: set[str] = {
     "cors_analysis",
     "tls_analysis",
     "race_condition",
+    "oauth_grant_abuse",
+    "ssh_key_injection",
+    "mailbox_exposure",
 }
 
 _OUTCOME_TO_REASON: dict[TaskOutcome, FeedbackReason] = {
@@ -645,6 +655,13 @@ class ExploitValidator:
             confidence=artifact.confidence_score,
         )
 
+        await self._revert_confirmed_mutation_if_declared(
+            scan_id=scan_id,
+            attack_task=attack_task,
+            attack_probe=attack_probe,
+            artifact=artifact,
+        )
+
         finding_id = artifact.finding_id or uuid4()
         artifact.finding_id = finding_id
         if artifact.id is None:
@@ -768,8 +785,8 @@ class ExploitValidator:
 
         same_body = attacker_body == owner_body
         attacker_is_denied = attacker_status in {401, 403}
-        owner_is_success = owner_status == 200
-        both_success = attacker_status == 200 and owner_status == 200
+        owner_is_success = owner_status in _DIFFERENTIAL_SUCCESS_STATUSES
+        both_success = attacker_status in _DIFFERENTIAL_SUCCESS_STATUSES and owner_status in _DIFFERENTIAL_SUCCESS_STATUSES
 
         if both_success and same_body:
             finding = artifact or ProofArtifact(
@@ -805,6 +822,140 @@ class ExploitValidator:
     async def _load_attack_task(self, attack_task_id: UUID) -> AttackTask | None:
         async with AsyncSessionLocal() as session:
             return await self._select_attack_task(session, attack_task_id)
+
+    async def _revert_confirmed_mutation_if_declared(
+        self,
+        scan_id: UUID | str,
+        attack_task: AttackTask,
+        attack_probe: RawProbe,
+        artifact: ProofArtifact,
+    ) -> None:
+        """Run and execute a declared cleanup action for a confirmed,
+        state-mutating finding (e.g. revoke a credential this probe just
+        created), before the finding is persisted.
+
+        An attack rule opts in by putting a "cleanup_step" dict (same shape
+        as a chain_steps entry: method/url_pattern/headers/params/body) in
+        its AttackTask.hypothesis, and extracting whatever the cleanup step
+        needs to target (e.g. a created resource's id — never its secret
+        value, which attack_worker._is_sensitive_chain_key redacts before
+        storage) under a plain key via that step's "extract" config. Classes
+        with nothing to revert (e.g. a read-only exposure check) simply
+        don't declare a cleanup_step, and this is a no-op for them.
+
+        Never raises and never blocks the finding from being persisted: the
+        proof is already captured by this point, so a cleanup failure is
+        logged and recorded on the artifact, not treated as invalidating
+        the finding.
+        """
+        try:
+            hypothesis = json.loads(attack_task.hypothesis) if attack_task.hypothesis else {}
+        except (json.JSONDecodeError, TypeError):
+            hypothesis = {}
+        cleanup_step = hypothesis.get("cleanup_step") if isinstance(hypothesis, dict) else None
+        if not isinstance(cleanup_step, dict):
+            return
+
+        extracted_values = attack_probe.response.get("extracted_values") if isinstance(attack_probe.response, dict) else None
+        extracted_values = extracted_values if isinstance(extracted_values, dict) else {}
+
+        cleanup_status = "skipped:unknown_error"
+        try:
+            rendered_step, unresolved = self._render_cleanup_step(cleanup_step, extracted_values)
+            if unresolved:
+                cleanup_status = f"failed:unresolved_placeholders={','.join(sorted(unresolved))}"
+            else:
+                cleanup_task_id = await self._dispatch_cleanup_task(
+                    scan_id=attack_task.scan_id,
+                    endpoint_id=attack_task.endpoint_id,
+                    parent_task_id=attack_task.id,
+                    attack_class=attack_task.attack_class,
+                    rendered_step=rendered_step,
+                )
+                from execution_plane.workers.dispatcher import _execute_attack_async
+
+                cleanup_probe = await _execute_attack_async(str(cleanup_task_id))
+                cleanup_status = self._cleanup_status_from_probe(cleanup_probe)
+        except Exception:
+            logger.exception(
+                "cleanup_action_failed",
+                scan_id=str(scan_id),
+                attack_task_id=str(attack_task.id),
+            )
+            cleanup_status = "failed:exception"
+
+        artifact.evidence_notes = f"{artifact.evidence_notes}; cleanup_status={cleanup_status}"
+        if cleanup_status != "reverted":
+            logger.error(
+                "cleanup_action_did_not_revert_confirmed_mutation",
+                scan_id=str(scan_id),
+                attack_task_id=str(attack_task.id),
+                cleanup_status=cleanup_status,
+            )
+
+    def _render_cleanup_step(
+        self, cleanup_step: dict[str, Any], extracted_values: dict[str, Any]
+    ) -> tuple[dict[str, Any], set[str]]:
+        unresolved: set[str] = set()
+
+        def render(value: Any) -> Any:
+            if isinstance(value, str):
+                resolved = value
+                for key, item in extracted_values.items():
+                    if item == "[REDACTED]":
+                        continue
+                    resolved = resolved.replace("{" + key + "}", str(item))
+                    resolved = resolved.replace("{extracted." + key + "}", str(item))
+                for match in _CLEANUP_PLACEHOLDER_RE.findall(resolved):
+                    unresolved.add(match)
+                return resolved
+            if isinstance(value, list):
+                return [render(item) for item in value]
+            if isinstance(value, dict):
+                return {str(key): render(item) for key, item in value.items()}
+            return value
+
+        rendered = render(cleanup_step)
+        if any(key in rendered for key in ("body", "json", "data")):
+            headers = rendered.get("headers")
+            headers = dict(headers) if isinstance(headers, dict) else {}
+            if not any(key.lower() == "content-type" for key in headers):
+                headers["Content-Type"] = "application/json"
+            rendered["headers"] = headers
+        return rendered, unresolved
+
+    def _cleanup_status_from_probe(self, cleanup_probe: RawProbe | None) -> str:
+        if cleanup_probe is None:
+            return "failed:no_probe_returned"
+        response = cleanup_probe.response if isinstance(cleanup_probe.response, dict) else {}
+        status = response.get("status")
+        if isinstance(status, int) and 200 <= status < 300:
+            return "reverted"
+        return f"failed:http_status_{status}"
+
+    async def _dispatch_cleanup_task(
+        self,
+        *,
+        scan_id: UUID,
+        endpoint_id: UUID,
+        parent_task_id: UUID,
+        attack_class: str,
+        rendered_step: dict[str, Any],
+    ) -> UUID:
+        cleanup_task = AttackTask(
+            scan_id=scan_id,
+            endpoint_id=endpoint_id,
+            attack_class=attack_class,
+            target_parameter="cleanup",
+            parent_task_id=parent_task_id,
+            replan_reason="auto_revert_confirmed_mutation",
+            hypothesis=json.dumps({"chain_steps": [rendered_step]}, sort_keys=True),
+            status=AttackTaskStatus.pending,
+        )
+        async with AsyncSessionLocal() as session:
+            session.add(cleanup_task)
+            await session.commit()
+            return cleanup_task.id
 
     async def _persist_probes_to_db(self, attack_probe: RawProbe, control_probe: RawProbe | None) -> None:
         async with AsyncSessionLocal() as session:
@@ -944,6 +1095,9 @@ class ExploitValidator:
             "oauth_state_csrf": _OauthStateCsrfStrategy(),
             "oauth_token_reuse": _OauthTokenReuseStrategy(),
             "oauth_error_disclosure": _OauthErrorDisclosureStrategy(),
+            "oauth_grant_abuse": OauthGrantAbuseStrategy(),
+            "ssh_key_injection": SshKeyInjectionStrategy(),
+            "mailbox_exposure": MailboxExposureStrategy(),
             "nosql_injection": _NoSqlInjectionStrategy(),
             "ssti": _SstiStrategy(),
             "ldap_injection": _LdapInjectionStrategy(),
@@ -1044,12 +1198,43 @@ class ExploitValidator:
     def _normalize_probe_body(self, attack_probe: RawProbe) -> str:
         body = attack_probe.response.get("body")
         if isinstance(body, str):
-            return body.strip()
+            parsed = self._parse_json_dict_or_list(body)
+            if parsed is not None:
+                body = parsed
+            else:
+                return body.strip()
         if isinstance(body, (dict, list)):
-            return json.dumps(body, sort_keys=True, separators=(",", ":"))
+            normalized = self._mask_identifier_fields(body)
+            return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
         if body is None:
             return ""
         return str(body).strip()
+
+    def _parse_json_dict_or_list(self, value: str) -> dict[str, Any] | list[Any] | None:
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return parsed if isinstance(parsed, (dict, list)) else None
+
+    def _mask_identifier_fields(self, value: Any) -> Any:
+        """Create-style differential probes (oauth_grant_abuse, ssh_key_injection)
+        get a freshly generated id back on every call — comparing bodies
+        byte-for-byte would make same_body always False even when the owner
+        and attacker calls are otherwise identical, so id/token/session-shaped
+        values are masked before comparison. Anything else (balances, scopes,
+        resource content) still has to match exactly."""
+        if isinstance(value, dict):
+            masked: dict[str, Any] = {}
+            for key, item in value.items():
+                if isinstance(key, str) and _IDENTIFIER_FIELD_RE.search(key):
+                    masked[key] = "<masked>"
+                else:
+                    masked[key] = self._mask_identifier_fields(item)
+            return masked
+        if isinstance(value, list):
+            return [self._mask_identifier_fields(item) for item in value]
+        return value
 
     def _sanitize_identity_label(self, raw_label: object) -> str | None:
         if not isinstance(raw_label, str):

@@ -31,6 +31,7 @@ class ScanPolicy(BaseModel):
     mutating_allowed: bool = False
     replay_allowed: bool = False
     oob_allowed: bool = False
+    credential_mutation_allowed: bool = False
 
 
 class ScopePolicy(BaseModel):

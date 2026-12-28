@@ -866,8 +866,8 @@ class ExploitValidator:
                 )
                 from execution_plane.workers.dispatcher import _execute_attack_async
 
-                await _execute_attack_async(str(cleanup_task_id))
-                cleanup_status = "reverted"
+                cleanup_probe = await _execute_attack_async(str(cleanup_task_id))
+                cleanup_status = self._cleanup_status_from_probe(cleanup_probe)
         except Exception:
             logger.exception(
                 "cleanup_action_failed",
@@ -908,7 +908,22 @@ class ExploitValidator:
             return value
 
         rendered = render(cleanup_step)
+        if any(key in rendered for key in ("body", "json", "data")):
+            headers = rendered.get("headers")
+            headers = dict(headers) if isinstance(headers, dict) else {}
+            if not any(key.lower() == "content-type" for key in headers):
+                headers["Content-Type"] = "application/json"
+            rendered["headers"] = headers
         return rendered, unresolved
+
+    def _cleanup_status_from_probe(self, cleanup_probe: RawProbe | None) -> str:
+        if cleanup_probe is None:
+            return "failed:no_probe_returned"
+        response = cleanup_probe.response if isinstance(cleanup_probe.response, dict) else {}
+        status = response.get("status")
+        if isinstance(status, int) and 200 <= status < 300:
+            return "reverted"
+        return f"failed:http_status_{status}"
 
     async def _dispatch_cleanup_task(
         self,

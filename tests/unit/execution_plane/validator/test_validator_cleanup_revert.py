@@ -108,7 +108,14 @@ def test_renders_cleanup_step_and_marks_reverted(monkeypatch: pytest.MonkeyPatch
 
     dispatch_mock = AsyncMock(return_value=uuid4())
     monkeypatch.setattr(validator, "_dispatch_cleanup_task", dispatch_mock)
-    execute_mock = AsyncMock()
+    reverted_probe = RawProbe(
+        id=uuid4(),
+        attack_task_id=uuid4(),
+        worker_id="w1",
+        request={},
+        response={"status": 200},
+    )
+    execute_mock = AsyncMock(return_value=reverted_probe)
     monkeypatch.setattr("execution_plane.workers.dispatcher._execute_attack_async", execute_mock)
 
     asyncio.run(
@@ -173,6 +180,91 @@ def test_redacted_extracted_value_is_treated_as_unresolved() -> None:
     )
 
     assert "cleanup_status=failed:unresolved_placeholders=access_token" in artifact.evidence_notes
+
+
+def test_non_2xx_cleanup_response_is_not_marked_reverted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cleanup HTTP call can run without raising and still fail on the
+    target's side (e.g. a 415/403/404) — caught live against crAPI, where
+    worker.execute() swallowed a non-2xx response instead of raising.
+    Only an actual 2xx response may mark cleanup_status=reverted.
+    """
+    import asyncio
+
+    validator = _validator()
+    hypothesis = {
+        "cleanup_step": {
+            "method": "DELETE",
+            "url_pattern": "https://example.test/oauth/credentials/{credential_id}",
+        },
+    }
+    task = _task(hypothesis)
+    probe = _probe(extracted_values={"credential_id": "cred_123"})
+    artifact = _artifact()
+
+    monkeypatch.setattr(validator, "_dispatch_cleanup_task", AsyncMock(return_value=uuid4()))
+    failed_probe = RawProbe(
+        id=uuid4(), attack_task_id=uuid4(), worker_id="w1", request={}, response={"status": 404}
+    )
+    monkeypatch.setattr(
+        "execution_plane.workers.dispatcher._execute_attack_async", AsyncMock(return_value=failed_probe)
+    )
+
+    asyncio.run(
+        validator._revert_confirmed_mutation_if_declared(
+            scan_id=uuid4(), attack_task=task, attack_probe=probe, artifact=artifact
+        )
+    )
+
+    assert "cleanup_status=failed:http_status_404" in artifact.evidence_notes
+
+
+def test_no_probe_returned_is_not_marked_reverted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """worker.execute() returns None when policy-blocked, auth-expired, or on
+    an internal exception — none of those are a successful revert."""
+    import asyncio
+
+    validator = _validator()
+    hypothesis = {
+        "cleanup_step": {
+            "method": "DELETE",
+            "url_pattern": "https://example.test/oauth/credentials/{credential_id}",
+        },
+    }
+    task = _task(hypothesis)
+    probe = _probe(extracted_values={"credential_id": "cred_123"})
+    artifact = _artifact()
+
+    monkeypatch.setattr(validator, "_dispatch_cleanup_task", AsyncMock(return_value=uuid4()))
+    monkeypatch.setattr("execution_plane.workers.dispatcher._execute_attack_async", AsyncMock(return_value=None))
+
+    asyncio.run(
+        validator._revert_confirmed_mutation_if_declared(
+            scan_id=uuid4(), attack_task=task, attack_probe=probe, artifact=artifact
+        )
+    )
+
+    assert "cleanup_status=failed:no_probe_returned" in artifact.evidence_notes
+
+
+def test_render_cleanup_step_defaults_content_type_for_json_body() -> None:
+    """Found live against crAPI: a PUT with a dict body and no Content-Type
+    header was sent as application/octet-stream and rejected with 415."""
+    validator = _validator()
+    rendered, unresolved = validator._render_cleanup_step(
+        {"method": "PUT", "body": {"id": "{credential_id}"}},
+        {"credential_id": "cred_123"},
+    )
+    assert rendered["headers"]["Content-Type"] == "application/json"
+    assert unresolved == set()
+
+
+def test_render_cleanup_step_respects_explicit_content_type() -> None:
+    validator = _validator()
+    rendered, _ = validator._render_cleanup_step(
+        {"method": "PUT", "headers": {"Content-Type": "text/plain"}, "body": {"id": "x"}},
+        {},
+    )
+    assert rendered["headers"]["Content-Type"] == "text/plain"
 
 
 def test_dispatch_exception_is_caught_and_recorded(monkeypatch: pytest.MonkeyPatch) -> None:

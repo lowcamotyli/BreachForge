@@ -344,7 +344,7 @@ def execute_attack(attack_task_id: str) -> None:
     asyncio.run(_execute_attack_async(attack_task_id))
 
 
-async def _execute_attack_async(attack_task_id: str, hypothesis_override: str | None = None) -> None:
+async def _execute_attack_async(attack_task_id: str, hypothesis_override: str | None = None) -> RawProbe | None:
     from uuid import UUID
 
     import structlog
@@ -352,7 +352,7 @@ async def _execute_attack_async(attack_task_id: str, hypothesis_override: str | 
     from execution_plane.workers.attack_worker import AttackWorker, AuthExpiredError
     from sqlalchemy import select
     from sqlalchemy.orm import selectinload
-    from storage.db.models import AttackTask, AttackTaskStatus, AuthContext, Endpoint, Scan
+    from storage.db.models import AttackTask, AttackTaskStatus, AuthContext, Endpoint, RawProbe, Scan
     from storage.db.session import AsyncSessionLocal
 
     logger = structlog.get_logger(__name__)
@@ -408,17 +408,20 @@ async def _execute_attack_async(attack_task_id: str, hypothesis_override: str | 
 
         worker = AttackWorker(auth_manager=manager)
         try:
-            await worker.execute(task, session_snapshot, hypothesis_override=hypothesis_override, policy=scan_policy)
+            raw_probe = await worker.execute(task, session_snapshot, hypothesis_override=hypothesis_override, policy=scan_policy)
             task.status = AttackTaskStatus.done
             await db.commit()
+            return raw_probe
         except AuthExpiredError:
             logger.warning("attack_task_paused_auth_expired", attack_task_id=attack_task_id, scan_id=str(scan.id))
             task.status = AttackTaskStatus.pending
             await db.commit()
+            return None
         except Exception:
             logger.exception("attack_task_execution_failed", attack_task_id=attack_task_id, scan_id=str(scan.id))
             task.status = AttackTaskStatus.failed
             await db.commit()
+            return None
         finally:
             await manager.close()
 

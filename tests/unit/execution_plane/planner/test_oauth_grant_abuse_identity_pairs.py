@@ -58,3 +58,15 @@ def test_ssh_key_injection_receives_owner_attacker_pairs_like_bola() -> None:
     pairs = planner._identity_pairs_for_rule(rule=rule, identity_matrix=identity_matrix)
 
     assert pairs == [("alice", "bob"), ("alice", "carol")]
+
+
+def test_mailbox_exposure_receives_owner_attacker_pairs_like_bola() -> None:
+    from execution_plane.planner.rules.mailbox_exposure import MailboxExposureRule
+
+    planner = AttackPlanner()
+    rule = MailboxExposureRule()
+    identity_matrix = {"alice": _identity("alice"), "bob": _identity("bob")}
+
+    pairs = planner._identity_pairs_for_rule(rule=rule, identity_matrix=identity_matrix)
+
+    assert pairs == [("alice", "bob")]

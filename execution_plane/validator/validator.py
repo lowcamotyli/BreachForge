@@ -35,6 +35,7 @@ from execution_plane.validator.strategies.oauth import (
 )
 from execution_plane.validator.strategies.oauth_grant_abuse import OauthGrantAbuseStrategy
 from execution_plane.validator.strategies.ssh_key_injection import SshKeyInjectionStrategy
+from execution_plane.validator.strategies.mailbox_exposure import MailboxExposureStrategy
 from execution_plane.validator.strategies.privilege_escalation import PrivilegeEscalationStrategy
 from execution_plane.validator.strategies.rate_limit_abuse import RateLimitAbuseStrategy
 from execution_plane.validator.strategies.session_misuse import SessionMisuseStrategy
@@ -164,6 +165,7 @@ SUPPORTED_ATTACK_CLASSES: set[str] = {
     "race_condition",
     "oauth_grant_abuse",
     "ssh_key_injection",
+    "mailbox_exposure",
 }
 
 _OUTCOME_TO_REASON: dict[TaskOutcome, FeedbackReason] = {
@@ -1095,6 +1097,7 @@ class ExploitValidator:
             "oauth_error_disclosure": _OauthErrorDisclosureStrategy(),
             "oauth_grant_abuse": OauthGrantAbuseStrategy(),
             "ssh_key_injection": SshKeyInjectionStrategy(),
+            "mailbox_exposure": MailboxExposureStrategy(),
             "nosql_injection": _NoSqlInjectionStrategy(),
             "ssti": _SstiStrategy(),
             "ldap_injection": _LdapInjectionStrategy(),

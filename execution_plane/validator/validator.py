@@ -34,6 +34,7 @@ from execution_plane.validator.strategies.oauth import (
     OauthTokenReuseStrategy,
 )
 from execution_plane.validator.strategies.oauth_grant_abuse import OauthGrantAbuseStrategy
+from execution_plane.validator.strategies.ssh_key_injection import SshKeyInjectionStrategy
 from execution_plane.validator.strategies.privilege_escalation import PrivilegeEscalationStrategy
 from execution_plane.validator.strategies.rate_limit_abuse import RateLimitAbuseStrategy
 from execution_plane.validator.strategies.session_misuse import SessionMisuseStrategy
@@ -104,6 +105,7 @@ DEFAULT_PROOF_CONFIDENCE_THRESHOLD = float(os.getenv("DEFAULT_PROOF_CONFIDENCE_T
 LOW_CONFIDENCE_STORE_THRESHOLD = 0.50
 _CLEANUP_PLACEHOLDER_RE = re.compile(r"\{(?:extracted\.)?([a-zA-Z0-9_]+)\}")
 _DIFFERENTIAL_SUCCESS_STATUSES = {200, 201, 204}
+_IDENTIFIER_FIELD_RE = re.compile(r"(^id$|_id$|id$|token|session)", re.IGNORECASE)
 _FORBIDDEN_IDENTITY_LABEL_TOKENS: tuple[str, ...] = ("token", "cookie", "bearer", "authorization", "password", "secret")
 _RACE_RECONCILE_CLASSES: frozenset[str] = frozenset(
     {
@@ -161,6 +163,7 @@ SUPPORTED_ATTACK_CLASSES: set[str] = {
     "tls_analysis",
     "race_condition",
     "oauth_grant_abuse",
+    "ssh_key_injection",
 }
 
 _OUTCOME_TO_REASON: dict[TaskOutcome, FeedbackReason] = {
@@ -1091,6 +1094,7 @@ class ExploitValidator:
             "oauth_token_reuse": _OauthTokenReuseStrategy(),
             "oauth_error_disclosure": _OauthErrorDisclosureStrategy(),
             "oauth_grant_abuse": OauthGrantAbuseStrategy(),
+            "ssh_key_injection": SshKeyInjectionStrategy(),
             "nosql_injection": _NoSqlInjectionStrategy(),
             "ssti": _SstiStrategy(),
             "ldap_injection": _LdapInjectionStrategy(),
@@ -1191,12 +1195,43 @@ class ExploitValidator:
     def _normalize_probe_body(self, attack_probe: RawProbe) -> str:
         body = attack_probe.response.get("body")
         if isinstance(body, str):
-            return body.strip()
+            parsed = self._parse_json_dict_or_list(body)
+            if parsed is not None:
+                body = parsed
+            else:
+                return body.strip()
         if isinstance(body, (dict, list)):
-            return json.dumps(body, sort_keys=True, separators=(",", ":"))
+            normalized = self._mask_identifier_fields(body)
+            return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
         if body is None:
             return ""
         return str(body).strip()
+
+    def _parse_json_dict_or_list(self, value: str) -> dict[str, Any] | list[Any] | None:
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return parsed if isinstance(parsed, (dict, list)) else None
+
+    def _mask_identifier_fields(self, value: Any) -> Any:
+        """Create-style differential probes (oauth_grant_abuse, ssh_key_injection)
+        get a freshly generated id back on every call — comparing bodies
+        byte-for-byte would make same_body always False even when the owner
+        and attacker calls are otherwise identical, so id/token/session-shaped
+        values are masked before comparison. Anything else (balances, scopes,
+        resource content) still has to match exactly."""
+        if isinstance(value, dict):
+            masked: dict[str, Any] = {}
+            for key, item in value.items():
+                if isinstance(key, str) and _IDENTIFIER_FIELD_RE.search(key):
+                    masked[key] = "<masked>"
+                else:
+                    masked[key] = self._mask_identifier_fields(item)
+            return masked
+        if isinstance(value, list):
+            return [self._mask_identifier_fields(item) for item in value]
+        return value
 
     def _sanitize_identity_label(self, raw_label: object) -> str | None:
         if not isinstance(raw_label, str):

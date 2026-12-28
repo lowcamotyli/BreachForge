@@ -61,11 +61,17 @@ def _probe(*, attack_task_id, status: int, body: str) -> RawProbe:
 
 @pytest.mark.asyncio
 async def test_attacker_getting_same_success_as_owner_confirms_finding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Caught live against a synthetic target (see Stage 2 verification): a
+    create endpoint hands back a freshly generated id on every call, so the
+    owner and attacker bodies are never byte-identical even when the
+    vulnerability is real — only the id differs. The gate must still
+    confirm here, which requires _mask_identifier_fields to have masked
+    the "id" key before the same_body comparison."""
     validator = _validator()
     owner_task = _task(identity_selector="alice", owner_identity="alice")
     attacker_task = _task(identity_selector="bob", owner_identity="alice")
     owner_probe = _probe(attack_task_id=owner_task.id, status=201, body='{"id": "grant_1", "scope": "full"}')
-    attacker_probe = _probe(attack_task_id=attacker_task.id, status=201, body='{"id": "grant_1", "scope": "full"}')
+    attacker_probe = _probe(attack_task_id=attacker_task.id, status=201, body='{"id": "grant_2", "scope": "full"}')
 
     monkeypatch.setattr(validator, "_load_attack_task", AsyncMock(return_value=owner_task))
 

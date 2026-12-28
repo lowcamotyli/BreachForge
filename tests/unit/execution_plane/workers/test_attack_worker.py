@@ -593,3 +593,67 @@ async def test_single_request_path_auto_extracts_id_like_values(monkeypatch: pyt
     extracted = result.response["extracted_values"]
     assert extracted["id"] == "cred_123"
     assert extracted["access_token"] == "[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_credential_mutation_policy_blocks_ssh_key_injection_even_when_mutating_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Injecting an SSH key is a persistence mechanism, not an ordinary
+    mutation, so it needs credential_mutation_allowed in addition to
+    mutating_allowed — same gate as oauth_grant_abuse."""
+    redis_client = MagicMock()
+    rate_limiter = _FakeRateLimiter(allow=True)
+
+    async def _to_thread_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    class _ForbiddenAsyncClient:
+        def __init__(self, **kwargs) -> None:
+            raise AssertionError("HTTP client should not be constructed when policy blocks")
+
+    monkeypatch.setattr(attack_worker_module.asyncio, "to_thread", _to_thread_inline)
+    monkeypatch.setattr(attack_worker_module.httpx, "AsyncClient", _ForbiddenAsyncClient)
+    worker = AttackWorker(redis_client=redis_client, rate_limiter=rate_limiter)
+    task = _build_task()
+    task.attack_class = "ssh_key_injection"
+    session = _build_session(task.scan_id)
+
+    result = await worker.execute(
+        task, session, policy=ScanPolicy(mutating_allowed=True, credential_mutation_allowed=False)
+    )
+
+    assert result is None
+    redis_client.xadd.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_credential_mutation_policy_allows_ssh_key_injection_when_explicitly_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_order: list[str] = []
+    redis_client = MagicMock()
+    redis_client.xadd.return_value = "1-0"
+    rate_limiter = _FakeRateLimiter(allow=True)
+
+    async def _to_thread_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(attack_worker_module.asyncio, "to_thread", _to_thread_inline)
+    monkeypatch.setattr(
+        attack_worker_module.httpx,
+        "AsyncClient",
+        lambda **kwargs: _FakeAsyncClient(call_order=call_order, **kwargs),
+    )
+    worker = AttackWorker(redis_client=redis_client, rate_limiter=rate_limiter)
+    task = _build_task()
+    task.attack_class = "ssh_key_injection"
+    session = _build_session(task.scan_id)
+
+    result = await worker.execute(
+        task, session, policy=ScanPolicy(mutating_allowed=True, credential_mutation_allowed=True)
+    )
+
+    assert result is not None
+    assert call_order == ["http_send"]
+    redis_client.xadd.assert_called_once()

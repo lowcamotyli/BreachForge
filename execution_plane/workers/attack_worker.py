@@ -45,6 +45,7 @@ BUSINESS_LOGIC_MUTATING_CLASSES = frozenset(
 CREDENTIAL_MUTATING_CLASSES = frozenset(
     {
         "oauth_grant_abuse",
+        "ssh_key_injection",
     }
 )
 

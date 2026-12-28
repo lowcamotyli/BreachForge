@@ -46,3 +46,15 @@ def test_unrelated_rule_still_returns_none() -> None:
     identity_matrix = {"alice": _identity("alice"), "bob": _identity("bob")}
 
     assert planner._identity_pairs_for_rule(rule=rule, identity_matrix=identity_matrix) is None
+
+
+def test_ssh_key_injection_receives_owner_attacker_pairs_like_bola() -> None:
+    from execution_plane.planner.rules.ssh_key_injection import SshKeyInjectionRule
+
+    planner = AttackPlanner()
+    rule = SshKeyInjectionRule()
+    identity_matrix = {"alice": _identity("alice"), "bob": _identity("bob"), "carol": _identity("carol")}
+
+    pairs = planner._identity_pairs_for_rule(rule=rule, identity_matrix=identity_matrix)
+
+    assert pairs == [("alice", "bob"), ("alice", "carol")]

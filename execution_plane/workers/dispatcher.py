@@ -404,9 +404,11 @@ async def _execute_attack_async(attack_task_id: str, hypothesis_override: str | 
         task.status = AttackTaskStatus.running
         await db.commit()
 
+        scan_policy = _scan_policy_from_scan(scan)
+
         worker = AttackWorker(auth_manager=manager)
         try:
-            await worker.execute(task, session_snapshot, hypothesis_override=hypothesis_override)
+            await worker.execute(task, session_snapshot, hypothesis_override=hypothesis_override, policy=scan_policy)
             task.status = AttackTaskStatus.done
             await db.commit()
         except AuthExpiredError:
@@ -419,6 +421,38 @@ async def _execute_attack_async(attack_task_id: str, hypothesis_override: str | 
             await db.commit()
         finally:
             await manager.close()
+
+
+def _scan_policy_from_scan(scan: object) -> object:
+    """Load the ScanPolicy the scan was created with, so AttackWorker.execute
+    actually enforces mutating_allowed/replay_allowed/oob_allowed.
+
+    Without this, _execute_attack_async never passed a policy to execute(),
+    so its `if policy is not None:` guard was always skipped — every
+    mutating attack class ran unconditionally regardless of the policy the
+    scan was created with. Found while designing an auto-revert mechanism
+    for credential-mutating attack classes, whose entire safety premise
+    depends on mutating actions actually being policy-gated in the first
+    place. Falls back to ScanPolicy()'s safe defaults (mutating_allowed=
+    False) if the stored policy is missing or malformed, rather than
+    silently allowing mutations.
+    """
+    import structlog
+    from api.models.requests import ScanPolicy
+
+    logger = structlog.get_logger(__name__)
+
+    stored_policy = getattr(scan, "policy", None)
+    if not isinstance(stored_policy, dict):
+        return ScanPolicy()
+    policy_payload = stored_policy.get("policy")
+    if not isinstance(policy_payload, dict):
+        return ScanPolicy()
+    try:
+        return ScanPolicy.model_validate(policy_payload)
+    except Exception:
+        logger.warning("scan_policy_parse_failed", scan_id=str(getattr(scan, "id", "")))
+        return ScanPolicy()
 
 
 def _session_snapshot_from_auth_context(auth_context: object, scan_id: object) -> object:

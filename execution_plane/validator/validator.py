@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -83,7 +84,7 @@ from execution_plane.validator.strategies.race_advanced import (
 from execution_plane.validator.strategies.race_condition import RaceConditionStrategy
 from execution_plane.validator.state_diff import compute_diff
 from execution_plane.planner.decision_log import FeedbackPayload, FeedbackReason, TaskOutcome
-from storage.db.models import AttackTask, ProofArtifact, RawProbe
+from storage.db.models import AttackTask, AttackTaskStatus, ProofArtifact, RawProbe
 from storage.db.session import AsyncSessionLocal
 from storage.evidence.store import EvidenceStore
 from storage.evidence.state_store import StateSnapshot
@@ -100,6 +101,7 @@ logger = structlog.get_logger(__name__)
 
 DEFAULT_PROOF_CONFIDENCE_THRESHOLD = float(os.getenv("DEFAULT_PROOF_CONFIDENCE_THRESHOLD", "0.85"))
 LOW_CONFIDENCE_STORE_THRESHOLD = 0.50
+_CLEANUP_PLACEHOLDER_RE = re.compile(r"\{(?:extracted\.)?([a-zA-Z0-9_]+)\}")
 _FORBIDDEN_IDENTITY_LABEL_TOKENS: tuple[str, ...] = ("token", "cookie", "bearer", "authorization", "password", "secret")
 _RACE_RECONCILE_CLASSES: frozenset[str] = frozenset(
     {
@@ -645,6 +647,13 @@ class ExploitValidator:
             confidence=artifact.confidence_score,
         )
 
+        await self._revert_confirmed_mutation_if_declared(
+            scan_id=scan_id,
+            attack_task=attack_task,
+            attack_probe=attack_probe,
+            artifact=artifact,
+        )
+
         finding_id = artifact.finding_id or uuid4()
         artifact.finding_id = finding_id
         if artifact.id is None:
@@ -805,6 +814,125 @@ class ExploitValidator:
     async def _load_attack_task(self, attack_task_id: UUID) -> AttackTask | None:
         async with AsyncSessionLocal() as session:
             return await self._select_attack_task(session, attack_task_id)
+
+    async def _revert_confirmed_mutation_if_declared(
+        self,
+        scan_id: UUID | str,
+        attack_task: AttackTask,
+        attack_probe: RawProbe,
+        artifact: ProofArtifact,
+    ) -> None:
+        """Run and execute a declared cleanup action for a confirmed,
+        state-mutating finding (e.g. revoke a credential this probe just
+        created), before the finding is persisted.
+
+        An attack rule opts in by putting a "cleanup_step" dict (same shape
+        as a chain_steps entry: method/url_pattern/headers/params/body) in
+        its AttackTask.hypothesis, and extracting whatever the cleanup step
+        needs to target (e.g. a created resource's id — never its secret
+        value, which attack_worker._is_sensitive_chain_key redacts before
+        storage) under a plain key via that step's "extract" config. Classes
+        with nothing to revert (e.g. a read-only exposure check) simply
+        don't declare a cleanup_step, and this is a no-op for them.
+
+        Never raises and never blocks the finding from being persisted: the
+        proof is already captured by this point, so a cleanup failure is
+        logged and recorded on the artifact, not treated as invalidating
+        the finding.
+        """
+        try:
+            hypothesis = json.loads(attack_task.hypothesis) if attack_task.hypothesis else {}
+        except (json.JSONDecodeError, TypeError):
+            hypothesis = {}
+        cleanup_step = hypothesis.get("cleanup_step") if isinstance(hypothesis, dict) else None
+        if not isinstance(cleanup_step, dict):
+            return
+
+        extracted_values = attack_probe.response.get("extracted_values") if isinstance(attack_probe.response, dict) else None
+        extracted_values = extracted_values if isinstance(extracted_values, dict) else {}
+
+        cleanup_status = "skipped:unknown_error"
+        try:
+            rendered_step, unresolved = self._render_cleanup_step(cleanup_step, extracted_values)
+            if unresolved:
+                cleanup_status = f"failed:unresolved_placeholders={','.join(sorted(unresolved))}"
+            else:
+                cleanup_task_id = await self._dispatch_cleanup_task(
+                    scan_id=attack_task.scan_id,
+                    endpoint_id=attack_task.endpoint_id,
+                    parent_task_id=attack_task.id,
+                    attack_class=attack_task.attack_class,
+                    rendered_step=rendered_step,
+                )
+                from execution_plane.workers.dispatcher import _execute_attack_async
+
+                await _execute_attack_async(str(cleanup_task_id))
+                cleanup_status = "reverted"
+        except Exception:
+            logger.exception(
+                "cleanup_action_failed",
+                scan_id=str(scan_id),
+                attack_task_id=str(attack_task.id),
+            )
+            cleanup_status = "failed:exception"
+
+        artifact.evidence_notes = f"{artifact.evidence_notes}; cleanup_status={cleanup_status}"
+        if cleanup_status != "reverted":
+            logger.error(
+                "cleanup_action_did_not_revert_confirmed_mutation",
+                scan_id=str(scan_id),
+                attack_task_id=str(attack_task.id),
+                cleanup_status=cleanup_status,
+            )
+
+    def _render_cleanup_step(
+        self, cleanup_step: dict[str, Any], extracted_values: dict[str, Any]
+    ) -> tuple[dict[str, Any], set[str]]:
+        unresolved: set[str] = set()
+
+        def render(value: Any) -> Any:
+            if isinstance(value, str):
+                resolved = value
+                for key, item in extracted_values.items():
+                    if item == "[REDACTED]":
+                        continue
+                    resolved = resolved.replace("{" + key + "}", str(item))
+                    resolved = resolved.replace("{extracted." + key + "}", str(item))
+                for match in _CLEANUP_PLACEHOLDER_RE.findall(resolved):
+                    unresolved.add(match)
+                return resolved
+            if isinstance(value, list):
+                return [render(item) for item in value]
+            if isinstance(value, dict):
+                return {str(key): render(item) for key, item in value.items()}
+            return value
+
+        rendered = render(cleanup_step)
+        return rendered, unresolved
+
+    async def _dispatch_cleanup_task(
+        self,
+        *,
+        scan_id: UUID,
+        endpoint_id: UUID,
+        parent_task_id: UUID,
+        attack_class: str,
+        rendered_step: dict[str, Any],
+    ) -> UUID:
+        cleanup_task = AttackTask(
+            scan_id=scan_id,
+            endpoint_id=endpoint_id,
+            attack_class=attack_class,
+            target_parameter="cleanup",
+            parent_task_id=parent_task_id,
+            replan_reason="auto_revert_confirmed_mutation",
+            hypothesis=json.dumps({"chain_steps": [rendered_step]}, sort_keys=True),
+            status=AttackTaskStatus.pending,
+        )
+        async with AsyncSessionLocal() as session:
+            session.add(cleanup_task)
+            await session.commit()
+            return cleanup_task.id
 
     async def _persist_probes_to_db(self, attack_probe: RawProbe, control_probe: RawProbe | None) -> None:
         async with AsyncSessionLocal() as session:

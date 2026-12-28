@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import deque
 from datetime import UTC, datetime
 from dataclasses import dataclass
 from types import ModuleType
@@ -267,18 +266,21 @@ def test_parameter_dataclass_fields() -> None:
     assert parameter.type == "integer"
 
 
-def test_enqueue_discovered_link_ignores_out_of_scope() -> None:
+def test_register_discovered_link_ignores_out_of_scope() -> None:
+    # Covers the same scoping contract the old URL-queue-based
+    # _enqueue_discovered_link had: links are recorded as endpoints only when
+    # in scope. The crawler no longer queues hrefs for page.goto() navigation
+    # (see execution_plane/crawler/engine.py's _explore_spa for why — a plain
+    # goto() to a client-routed SPA path typically 404s server-side), so there
+    # is no to_visit queue left to assert on.
     engine = _build_engine(["example.com"])
-    to_visit: deque[str] = deque(["https://app.example.com"])
-    visited = {"https://app.example.com"}
 
-    engine._enqueue_discovered_link("https://evil.example.net/phish", to_visit=to_visit, visited=visited)
-    engine._enqueue_discovered_link("https://api.example.com/v1/users", to_visit=to_visit, visited=visited)
-
-    assert list(to_visit) == ["https://app.example.com", "https://api.example.com/v1/users"]
+    engine._register_discovered_link("https://evil.example.net/phish")
+    engine._register_discovered_link("https://api.example.com/v1/users")
 
     asset_map = engine._asset_map_builder.build()
     indexed = {(endpoint.url_pattern, endpoint.method): endpoint for endpoint in asset_map.endpoints}
+    assert ("https://evil.example.net/phish", "GET") not in indexed
     assert indexed[("https://api.example.com/v1/users", "GET")].in_scope is True
 
 

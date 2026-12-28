@@ -5,7 +5,6 @@ import json
 import os
 import re
 import time
-from collections import deque
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
@@ -35,6 +34,33 @@ _XHR_OPEN_RE = re.compile(
     r"""open\(\s*(['"])(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\1\s*,\s*(['"])(?P<url>https?://[^'"]+|/[^'"]*)\3""",
     re.IGNORECASE,
 )
+# Path segments that make a link unsafe to click during passive recon (logging
+# the identity out, or triggering an irreversible action) even though it is
+# technically in scope and same-origin.
+_UNSAFE_LINK_PATTERN = re.compile(
+    r"(^|/)(logout|log-out|sign-?out|delete|remove|deactivate|unsubscribe|destroy|cancel-account)(/|$|\?)",
+    re.IGNORECASE,
+)
+_CLICK_SETTLE_MS = 700
+_NAVIGATION_WAIT_MS = 1500
+_MAX_CLICK_DEPTH = 4
+_MAX_CLICKED_LINKS = 80
+
+_CLICK_MATCHING_LINK_JS = """
+(hrefToMatch) => {
+    const anchors = Array.from(document.querySelectorAll('a[href]'));
+    const match = anchors.find(el => el.getAttribute('href') === hrefToMatch || el.href === hrefToMatch);
+    if (!match) {
+        return false;
+    }
+    if (match.target && match.target !== '' && match.target !== '_self') {
+        return false;
+    }
+    match.scrollIntoView({block: 'center'});
+    match.click();
+    return true;
+}
+"""
 
 
 @dataclass(slots=True)
@@ -82,6 +108,21 @@ class CrawlerReconEngine:
             )
             if self._session_snapshot.cookies:
                 await context.add_cookies(self._session_snapshot.cookies)
+            storage_seed_script = self._build_storage_seed_script()
+            if storage_seed_script is not None:
+                # Many SPAs decide client-side whether the user is "logged in"
+                # (and so whether to render a protected route at all, or
+                # bounce straight to /login) by reading a token out of
+                # localStorage/sessionStorage, not by looking at cookies or
+                # request headers. AuthManager already captures both during
+                # login (see SessionSnapshot.local_storage/.session_storage in
+                # control_plane/auth_manager.py) but, until now, nothing ever
+                # replayed them into the crawler's browser context — so the
+                # app's own JS always treated the crawl as unauthenticated,
+                # regardless of how correctly the session was bootstrapped.
+                # add_init_script runs before any page script, which is
+                # required for the app's own startup auth check to see it.
+                await context.add_init_script(script=storage_seed_script)
 
             async def route_handler(route: Route) -> None:
                 if self._is_in_scope(route.request.url):
@@ -128,18 +169,20 @@ class CrawlerReconEngine:
             page.on("request", on_request)
             page.on("response", on_response)
 
-            to_visit: deque[str] = deque([self._target_url])
-            visited: set[str] = set()
-            while to_visit and time.monotonic() < deadline:
-                current = to_visit.popleft()
-                if current in visited or not self._is_in_scope(current):
-                    continue
-                visited.add(current)
-                if not await self._navigate(page, current, deadline):
-                    break
-                await self._capture_discovered_endpoints(page=page, base_url=current, captured=captured)
-                for link in await self._extract_discovered_links(page):
-                    self._enqueue_discovered_link(link=link, to_visit=to_visit, visited=visited)
+            visited_hrefs: set[str] = set()
+            if await self._navigate(page, self._target_url, deadline):
+                await self._capture_discovered_endpoints(page=page, base_url=page.url, captured=captured)
+                # Single-page apps (React/Vue/Angular with client-side routing) are
+                # explored by clicking same-origin links in the live DOM, not by
+                # page.goto()-ing each discovered href: a fresh navigation re-requests
+                # the path from the server, which for a pure client-routed path (e.g.
+                # "/dashboard") typically 404s, since that path is never a real server
+                # route — it only exists once the SPA's own router mounts it after a
+                # click. Clicking lets the app's router (pushState) and the
+                # component's own data-fetching effects run normally, so their real
+                # XHR/fetch calls to the backend API — the endpoints we actually want
+                # to find — get captured by the request/response listeners above.
+                await self._explore_spa(page=page, deadline=deadline, captured=captured, visited_hrefs=visited_hrefs, depth=0)
 
             await self._probe_method_coverage(context, captured, deadline)
             await self._annotate_auth_requirements(playwright, captured, deadline)
@@ -161,6 +204,20 @@ class CrawlerReconEngine:
         asset_map = self._asset_map_builder.build()
         logger.info("crawler_recon_completed", endpoint_count=len(asset_map.endpoints))
         return asset_map
+
+    def _build_storage_seed_script(self) -> str | None:
+        local_storage = self._session_snapshot.local_storage or {}
+        session_storage = self._session_snapshot.session_storage or {}
+        if not local_storage and not session_storage:
+            return None
+        return (
+            "(() => {"
+            f"const local = {json.dumps(local_storage)};"
+            f"const session = {json.dumps(session_storage)};"
+            "try { for (const k in local) { window.localStorage.setItem(k, local[k]); } } catch (e) {}"
+            "try { for (const k in session) { window.sessionStorage.setItem(k, session[k]); } } catch (e) {}"
+            "})();"
+        )
 
     async def _navigate(self, page: Any, url: str, deadline: float) -> bool:
         remaining_ms = int(max((deadline - time.monotonic()) * 1000, 0))
@@ -192,25 +249,101 @@ class CrawlerReconEngine:
             links.append(resolved)
         return links
 
-    def _enqueue_discovered_link(self, link: str, to_visit: deque[str], visited: set[str]) -> None:
-        in_scope = self._is_in_scope(link)
-        if not in_scope:
+    def _register_discovered_link(self, link: str) -> None:
+        """Record a discovered href as a known (page) route, regardless of
+        whether it was actually clicked/explored (depth/time/link budgets can
+        stop exploration before every discovered link is visited)."""
+        if not self._is_in_scope(link):
             return
         self._asset_map_builder.add_endpoint(
             url=self._strip_query(link),
             method="GET",
-            in_scope=in_scope,
+            in_scope=True,
             auth_required=False,
             parameters=self._extract_query_params(link),
             source="crawler",
             observed_content_type=None,
             example_response_code=None,
         )
-        if not in_scope:
+
+    def _is_unsafe_to_click(self, link: str) -> bool:
+        """True for links whose path looks like it performs an action (log the
+        session out, delete/deactivate something) rather than navigate to a
+        page. Recon must not trigger these as a side effect of exploring."""
+        return bool(_UNSAFE_LINK_PATTERN.search(urlparse(link).path))
+
+    async def _explore_spa(
+        self,
+        page: Any,
+        deadline: float,
+        captured: dict[tuple[str, str], _CapturedRequest],
+        visited_hrefs: set[str],
+        depth: int,
+    ) -> None:
+        if depth >= _MAX_CLICK_DEPTH or time.monotonic() >= deadline:
             return
-        if link in visited or link in to_visit:
+        current_page_url = page.url
+        links = await self._extract_discovered_links(page)
+        for link in links:
+            if time.monotonic() >= deadline or len(visited_hrefs) >= _MAX_CLICKED_LINKS:
+                return
+            stripped = self._strip_query(link)
+            if stripped in visited_hrefs:
+                continue
+            visited_hrefs.add(stripped)
+            self._register_discovered_link(link)
+            if self._is_unsafe_to_click(link):
+                continue
+            if not await self._click_link(page, link, deadline):
+                continue
+            await self._capture_discovered_endpoints(page=page, base_url=page.url, captured=captured)
+            await self._explore_spa(
+                page=page, deadline=deadline, captured=captured, visited_hrefs=visited_hrefs, depth=depth + 1
+            )
+            await self._return_to(page, current_page_url, deadline)
+
+    async def _click_link(self, page: Any, link: str, deadline: float) -> bool:
+        remaining_ms = int(max((deadline - time.monotonic()) * 1000, 0))
+        if remaining_ms <= 0:
+            return False
+        try:
+            # A click on a client-routed <a> usually triggers no real browser
+            # navigation at all (the router intercepts it with pushState), so
+            # we cannot generically "wait for navigation" here. expect_navigation
+            # covers the case where it *does* cause a full reload (a plain
+            # server-rendered link); its timeout is the expected, common path
+            # for pure client-side routing and is not treated as an error.
+            try:
+                async with page.expect_navigation(timeout=min(_NAVIGATION_WAIT_MS, remaining_ms)):
+                    clicked = await page.evaluate(_CLICK_MATCHING_LINK_JS, link)
+            except Exception:
+                clicked = await page.evaluate(_CLICK_MATCHING_LINK_JS, link)
+            if not clicked:
+                return False
+            await page.wait_for_timeout(min(_CLICK_SETTLE_MS, remaining_ms))
+            return True
+        except Exception:
+            return False
+
+    async def _return_to(self, page: Any, previous_url: str, deadline: float) -> None:
+        if page.url == previous_url:
             return
-        to_visit.append(link)
+        remaining_ms = int(max((deadline - time.monotonic()) * 1000, 0))
+        if remaining_ms <= 0:
+            return
+        try:
+            await page.go_back(timeout=min(_NAVIGATION_WAIT_MS, remaining_ms), wait_until="domcontentloaded")
+        except Exception:
+            pass
+        if page.url != previous_url:
+            # The app didn't restore the exact prior state via history
+            # back-navigation (e.g. it doesn't listen for popstate). Re-entering
+            # through a fresh goto() to the original client-routed path would
+            # often 404 server-side (see the comment in run()), so we accept
+            # drifting to whatever state go_back() left us in rather than risk
+            # that; the visited_hrefs set still prevents re-exploring the same
+            # link from here.
+            return
 
     async def _capture_discovered_endpoints(
         self,

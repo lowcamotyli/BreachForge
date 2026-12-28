@@ -20,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from api.middleware.logging import redact_for_audit
-from api.routers.session import validate_session_snapshot
 from control_plane.auth_manager import SessionSnapshot, _decrypt_snapshot_field, purge_scan_credentials
 from storage.db.models import (
     AssetMap,
@@ -471,6 +470,15 @@ class ScanOrchestrator:
             return False
 
         try:
+            # Deferred import: api.routers.session is reached through api.routers'
+            # package __init__, which imports api.routers.scans, which imports this
+            # module (control_plane.orchestrator) for ScanConfig/preflight_auth_check.
+            # A module-level import here created a circular import that only failed
+            # when this module was the first to be imported in the process — e.g. the
+            # plain `rq worker` process, which never imports the `api.routers` package
+            # as a whole. Keeping the import local avoids the cycle entirely.
+            from api.routers.session import validate_session_snapshot
+
             snapshot = self._session_snapshot_from_auth_context(auth_context, scan_id)
             result = await validate_session_snapshot(
                 snapshot,

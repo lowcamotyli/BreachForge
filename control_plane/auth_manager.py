@@ -35,7 +35,52 @@ MAX_STORAGE_VALUE_BYTES = 4096
 
 REDACTED_FIELDS = {"authorization", "cookie", "password", "token"}
 
+_TOKEN_KEY_HINTS = ("accesstoken", "access_token", "authtoken", "auth_token", "idtoken", "jwt")
+_MAX_TOKEN_SEARCH_DEPTH = 5
+
 logger = structlog.get_logger(__name__)
+
+
+def _deep_find_token(value: Any, depth: int = 0) -> str | None:
+    """Search a (possibly doubly-JSON-encoded) localStorage/sessionStorage
+    value for something that looks like a bearer token, at any nesting depth.
+
+    State-management libraries like redux-persist store each reducer's state
+    as its own JSON *string* nested inside an outer JSON object, so a single
+    json.loads() on the raw localStorage value is not enough — the access
+    token can be two or more string-encode/decode layers deep. depth is
+    capped defensively since this walks attacker/app-controlled content.
+    """
+    if depth > _MAX_TOKEN_SEARCH_DEPTH:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped[0] not in "{[":
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return _deep_find_token(parsed, depth + 1)
+    if isinstance(value, dict):
+        for key, inner_value in value.items():
+            if (
+                isinstance(inner_value, str)
+                and inner_value
+                and any(hint in str(key).lower() for hint in _TOKEN_KEY_HINTS)
+            ):
+                return inner_value
+        for inner_value in value.values():
+            found = _deep_find_token(inner_value, depth + 1)
+            if found:
+                return found
+        return None
+    if isinstance(value, list):
+        for item in value:
+            found = _deep_find_token(item, depth + 1)
+            if found:
+                return found
+    return None
 
 __all__ = [
     "AuthManager",
@@ -246,7 +291,9 @@ class SessionSnapshot:
 class BrowserSessionImporter:
     async def import_from_browser(self, url: str, wait_seconds: int = 5) -> SessionSnapshot:
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(headless=True)
+            browser = await playwright.chromium.launch(
+                headless=True, executable_path=os.getenv("PROOFSCAN_CHROMIUM_PATH") or None
+            )
             context = await browser.new_context()
             page = await context.new_page()
 
@@ -799,14 +846,24 @@ class AuthManager:
         credentials = auth_input.credentials or {}
         auth_headers: dict[str, str] = {}
         csrf_tokens: dict[str, str] = {}
+        local_storage: dict[str, str] = {}
+        session_storage: dict[str, str] = {}
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(
+                headless=True, executable_path=os.getenv("PROOFSCAN_CHROMIUM_PATH") or None
+            )
             context = await browser.new_context()
             page = await context.new_page()
 
             await self._run_login_steps(page, steps, credentials)
-            await self._capture_dynamic_auth(page, auth_headers, csrf_tokens)
+            await self._capture_dynamic_auth(
+                page,
+                auth_headers,
+                csrf_tokens,
+                local_storage_out=local_storage,
+                session_storage_out=session_storage,
+            )
             cookies = await context.cookies()
 
             await browser.close()
@@ -817,6 +874,8 @@ class AuthManager:
             cookies=cookies,
             auth_headers=auth_headers,
             csrf_tokens=csrf_tokens,
+            local_storage=local_storage,
+            session_storage=session_storage,
             captured_at=datetime.now(UTC),
             expires_at=expires_at,
         )
@@ -829,6 +888,7 @@ class AuthManager:
                 if not isinstance(url, str):
                     raise ValueError(f"Invalid navigate step at index {index}")
                 await page.goto(url)
+                await self._settle_after_login_step(page)
                 continue
 
             if action == "fill":
@@ -844,22 +904,48 @@ class AuthManager:
                 if not isinstance(selector, str):
                     raise ValueError(f"Invalid click selector at index {index}")
                 await page.click(selector)
+                await self._settle_after_login_step(page)
                 continue
 
             if action == "wait_for_url":
                 pattern = step.get("pattern")
                 if not isinstance(pattern, str):
                     raise ValueError(f"Invalid wait_for_url pattern at index {index}")
+                # Note: a pattern that is already present in the pre-login URL
+                # (e.g. "/" against "http://host/login") resolves immediately,
+                # before the login request this step is meant to wait for has
+                # even completed — see _settle_after_login_step for why every
+                # step that can trigger a login still needs a settle wait.
                 await page.wait_for_url(f"**{pattern}**")
+                await self._settle_after_login_step(page)
                 continue
 
             raise ValueError(f"Unsupported login_recipe action at index {index}: {action}")
+
+    async def _settle_after_login_step(self, page: Page) -> None:
+        """Give the app's own login request (and any dashboard data it fetches
+        right after) a chance to finish before the caller reads cookies/
+        localStorage. Without this, _capture_dynamic_auth can run while the
+        login is still in flight — most visibly when a login_recipe's
+        wait_for_url pattern is too broad to actually distinguish "logged in"
+        from "still on the login page" (e.g. a pattern that matches the site
+        root also trivially matches .../login), which resolves instantly and
+        captures a pre-login snapshot (client-side auth state, e.g. a
+        redux-persist store, still showing isLoggedIn: false) instead of a
+        real one."""
+        try:
+            await page.wait_for_load_state("networkidle", timeout=3000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(500)
 
     async def _capture_dynamic_auth(
         self,
         page: Page,
         auth_headers: dict[str, str],
         csrf_tokens: dict[str, str],
+        local_storage_out: dict[str, str] | None = None,
+        session_storage_out: dict[str, str] | None = None,
     ) -> None:
         local_storage = await page.evaluate(
             """
@@ -875,17 +961,68 @@ class AuthManager:
             """
         )
 
-        if not isinstance(local_storage, dict):
-            return
+        # Many SPAs (e.g. anything using redux-persist, Vuex-persist, or a
+        # hand-rolled auth store) do not gate "is this user logged in" on a
+        # single conveniently-named localStorage key — crAPI, for instance,
+        # keeps the whole logged-in user object, including the access token,
+        # serialized inside a single `persist:reducers` key. The heuristic
+        # "a key containing 'token'" below can still miss the real token
+        # entirely for such apps, so capture *all* of localStorage/
+        # sessionStorage verbatim too (local_storage_out/session_storage_out)
+        # so a consumer — e.g. CrawlerReconEngine, which replays these via
+        # context.add_init_script — can restore the exact client-side auth
+        # state the real login produced, not our best guess at it.
+        if isinstance(local_storage, dict):
+            if local_storage_out is not None:
+                for key, value in list(local_storage.items())[:MAX_STORAGE_KEYS]:
+                    if isinstance(key, str) and isinstance(value, str):
+                        local_storage_out[key] = value[:MAX_STORAGE_VALUE_BYTES]
 
-        for key, value in local_storage.items():
-            if not isinstance(key, str) or not isinstance(value, str):
-                continue
-            key_lower = key.lower()
-            if "csrf" in key_lower:
-                csrf_tokens[key] = value
-            if "token" in key_lower and "Authorization" not in auth_headers:
-                auth_headers["Authorization"] = f"Bearer {value}"
+            for key, value in local_storage.items():
+                if not isinstance(key, str) or not isinstance(value, str):
+                    continue
+                key_lower = key.lower()
+                if "csrf" in key_lower:
+                    csrf_tokens[key] = value
+                if "token" in key_lower and "Authorization" not in auth_headers:
+                    auth_headers["Authorization"] = f"Bearer {value}"
+
+            if "Authorization" not in auth_headers:
+                # Fallback for apps where no top-level key name hints at a
+                # token (e.g. redux-persist's `persist:reducers`, which nests
+                # the real access token inside a doubly-JSON-encoded blob:
+                # {"userReducer": "{\"accessToken\": \"...\", ...}", ...}).
+                # Without this, validate_session_snapshot (a plain HTTP probe,
+                # not a browser — it cannot read the SPA's own Redux state the
+                # way the crawler's replayed localStorage can) has no token to
+                # authenticate with and the whole scan aborts as
+                # SESSION_INVALID even though the user truly is logged in.
+                for value in local_storage.values():
+                    if not isinstance(value, str):
+                        continue
+                    found_token = _deep_find_token(value)
+                    if found_token:
+                        auth_headers["Authorization"] = f"Bearer {found_token}"
+                        break
+
+        if session_storage_out is not None:
+            session_storage = await page.evaluate(
+                """
+                () => {
+                    const data = {};
+                    for (let i = 0; i < sessionStorage.length; i++) {
+                        const key = sessionStorage.key(i);
+                        if (!key) continue;
+                        data[key] = sessionStorage.getItem(key);
+                    }
+                    return data;
+                }
+                """
+            )
+            if isinstance(session_storage, dict):
+                for key, value in list(session_storage.items())[:MAX_STORAGE_KEYS]:
+                    if isinstance(key, str) and isinstance(value, str):
+                        session_storage_out[key] = value[:MAX_STORAGE_VALUE_BYTES]
 
     async def _health_loop(self) -> None:
         while self._active:

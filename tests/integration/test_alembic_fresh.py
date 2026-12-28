@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 ROOT_DIR = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = ROOT_DIR / "alembic.ini"
 DEFAULT_TEST_DATABASE_URL = "postgresql+asyncpg://proofscan:proofscan@localhost:5432/proofscan_test"
-REQUIRED_TABLES = {"scans", "findings", "proof_artifacts", "attack_tasks", "runners"}
+REQUIRED_TABLES = {"scans", "findings", "proof_artifacts", "attack_tasks", "runners", "audit_events"}
 
 
 def _sync_url(database_url: str, database: str | None = None) -> URL:

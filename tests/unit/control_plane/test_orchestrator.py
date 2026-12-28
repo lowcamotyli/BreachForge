@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 import control_plane.orchestrator as orchestrator_module
+import api.routers.session as session_module
 from api.routers.session import SessionValidationResult
 from control_plane.orchestrator import (
     ScanAbortReason,
@@ -149,8 +150,10 @@ async def test_recon_complete_aborts_when_imported_session_probe_fails(
     orchestrator._session_factory = _ScanSessionFactory(scan, captured_events)  # type: ignore[assignment]
     orchestrator._update_scan = AsyncMock()
     validate_session = AsyncMock(return_value=SessionValidationResult(valid=False, reason="auth_rejected"))
+    # orchestrator imports validate_session_snapshot locally (see
+    # control_plane/orchestrator.py for why), so patch it at its defining module.
     monkeypatch.setattr(
-        orchestrator_module,
+        session_module,
         "validate_session_snapshot",
         validate_session,
     )

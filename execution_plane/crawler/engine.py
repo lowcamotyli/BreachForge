@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from collections import deque
@@ -72,7 +73,9 @@ class CrawlerReconEngine:
         captured: dict[tuple[str, str], _CapturedRequest] = {}
 
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(headless=True)
+            browser = await playwright.chromium.launch(
+                headless=True, executable_path=os.getenv("PROOFSCAN_CHROMIUM_PATH") or None
+            )
             context = await browser.new_context(
                 extra_http_headers=self._session_snapshot.auth_headers or None,
                 ignore_https_errors=True,
@@ -430,7 +433,11 @@ class CrawlerReconEngine:
     ) -> None:
         unauth_context = await playwright.request.new_context(ignore_https_errors=True)
         try:
-            for request in captured.values():
+            # Snapshot before iterating: each await below yields control back to the
+            # event loop, where the page's still-active route handler keeps adding
+            # newly observed requests to `captured`, which raised
+            # "RuntimeError: dictionary changed size during iteration" here.
+            for request in list(captured.values()):
                 if time.monotonic() >= deadline or not request.in_scope:
                     break
                 unauth_status = await self._probe_without_auth(unauth_context, request, deadline)
@@ -658,7 +665,16 @@ async def _run_crawler_async(scan_id: str) -> None:
                         method=endpoint.method,
                         auth_required=endpoint.auth_required,
                         parameters=endpoint.parameters,
-                        source=endpoint.source,
+                        # AssetMapBuilder tracks `source` as list[EndpointSource] (an
+                        # endpoint can be discovered by more than one route), but the
+                        # `endpoints.source` DB column is a single VARCHAR(32). Persist
+                        # the primary (first-seen) source, matching the convention
+                        # AssetMapBuilder.source_summary() already uses.
+                        source=(
+                            endpoint.source[0]
+                            if isinstance(endpoint.source, list) and endpoint.source
+                            else (endpoint.source if isinstance(endpoint.source, str) else "crawler")
+                        ),
                         observed_content_type=endpoint.observed_content_type,
                         example_response_code=endpoint.example_response_code,
                     )

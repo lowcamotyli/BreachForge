@@ -33,6 +33,7 @@ from execution_plane.validator.strategies.oauth import (
     OauthStateCsrfStrategy,
     OauthTokenReuseStrategy,
 )
+from execution_plane.validator.strategies.oauth_grant_abuse import OauthGrantAbuseStrategy
 from execution_plane.validator.strategies.privilege_escalation import PrivilegeEscalationStrategy
 from execution_plane.validator.strategies.rate_limit_abuse import RateLimitAbuseStrategy
 from execution_plane.validator.strategies.session_misuse import SessionMisuseStrategy
@@ -102,6 +103,7 @@ logger = structlog.get_logger(__name__)
 DEFAULT_PROOF_CONFIDENCE_THRESHOLD = float(os.getenv("DEFAULT_PROOF_CONFIDENCE_THRESHOLD", "0.85"))
 LOW_CONFIDENCE_STORE_THRESHOLD = 0.50
 _CLEANUP_PLACEHOLDER_RE = re.compile(r"\{(?:extracted\.)?([a-zA-Z0-9_]+)\}")
+_DIFFERENTIAL_SUCCESS_STATUSES = {200, 201, 204}
 _FORBIDDEN_IDENTITY_LABEL_TOKENS: tuple[str, ...] = ("token", "cookie", "bearer", "authorization", "password", "secret")
 _RACE_RECONCILE_CLASSES: frozenset[str] = frozenset(
     {
@@ -158,6 +160,7 @@ SUPPORTED_ATTACK_CLASSES: set[str] = {
     "cors_analysis",
     "tls_analysis",
     "race_condition",
+    "oauth_grant_abuse",
 }
 
 _OUTCOME_TO_REASON: dict[TaskOutcome, FeedbackReason] = {
@@ -777,8 +780,8 @@ class ExploitValidator:
 
         same_body = attacker_body == owner_body
         attacker_is_denied = attacker_status in {401, 403}
-        owner_is_success = owner_status == 200
-        both_success = attacker_status == 200 and owner_status == 200
+        owner_is_success = owner_status in _DIFFERENTIAL_SUCCESS_STATUSES
+        both_success = attacker_status in _DIFFERENTIAL_SUCCESS_STATUSES and owner_status in _DIFFERENTIAL_SUCCESS_STATUSES
 
         if both_success and same_body:
             finding = artifact or ProofArtifact(
@@ -1087,6 +1090,7 @@ class ExploitValidator:
             "oauth_state_csrf": _OauthStateCsrfStrategy(),
             "oauth_token_reuse": _OauthTokenReuseStrategy(),
             "oauth_error_disclosure": _OauthErrorDisclosureStrategy(),
+            "oauth_grant_abuse": OauthGrantAbuseStrategy(),
             "nosql_injection": _NoSqlInjectionStrategy(),
             "ssti": _SstiStrategy(),
             "ldap_injection": _LdapInjectionStrategy(),
